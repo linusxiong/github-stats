@@ -65,54 +65,51 @@ class Queries(object):
                     return result
         return dict()
 
-    async def query_rest(self, path: str, params: Optional[Dict] = None) -> Dict:
+    async def query_rest(self, path: str, params: Optional[Dict] = None) -> Any:
         """
         Make a request to the REST API
         :param path: API path to query
         :param params: Query parameters to be passed to the API
-        :return: deserialized REST JSON output
+        :return: deserialized REST JSON output (empty dict if unavailable)
         """
+        headers = {
+            "Authorization": f"token {self.access_token}",
+        }
+        if params is None:
+            params = dict()
+        if path.startswith("/"):
+            path = path[1:]
 
+        network_errors = 0
         for _ in range(60):
-            headers = {
-                "Authorization": f"token {self.access_token}",
-            }
-            if params is None:
-                params = dict()
-            if path.startswith("/"):
-                path = path[1:]
             try:
                 async with self.semaphore:
-                    r_async = await self.session.get(
+                    async with self.session.get(
                         f"https://api.github.com/{path}",
                         headers=headers,
                         params=tuple(params.items()),
-                    )
-                if r_async.status == 202:
-                    # print(f"{path} returned 202. Retrying...")
-                    print(f"A path returned 202. Retrying...")
-                    await asyncio.sleep(2)
-                    continue
+                    ) as r:
+                        status = r.status
+                        if status == 200:
+                            return await r.json()
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                # Do not print the URL: it may leak private repository names
+                network_errors += 1
+                print(f"REST query failed ({type(e).__name__}). Retrying...")
+                if network_errors >= 3:
+                    return dict()
+                await asyncio.sleep(2)
+                continue
 
-                result = await r_async.json()
-                if result is not None:
-                    return result
-            except:
-                print("aiohttp failed for rest query")
-                # Fall back on non-async requests
-                async with self.semaphore:
-                    r_requests = requests.get(
-                        f"https://api.github.com/{path}",
-                        headers=headers,
-                        params=tuple(params.items()),
-                    )
-                    if r_requests.status_code == 202:
-                        print(f"A path returned 202. Retrying...")
-                        await asyncio.sleep(2)
-                        continue
-                    elif r_requests.status_code == 200:
-                        return r_requests.json()
-        # print(f"There were too many 202s. Data for {path} will be incomplete.")
+            if status == 202:
+                # GitHub is still computing the statistics; try again shortly
+                await asyncio.sleep(2)
+                continue
+
+            # 204 (empty repository), 403/404 (no access), etc. will not
+            # change by retrying, so give up on this path immediately
+            return dict()
+
         print("There were too many 202s. Data for this repository will be incomplete.")
         return dict()
 
@@ -481,9 +478,10 @@ Languages:
         """
         if self._lines_changed is not None:
             return self._lines_changed
-        additions = 0
-        deletions = 0
-        for repo in await self.repos:
+
+        async def repo_lines(repo: str) -> Tuple[int, int]:
+            additions = 0
+            deletions = 0
             r = await self.queries.query_rest(f"/repos/{repo}/stats/contributors")
             for author_obj in r:
                 # Handle malformed response from the API by skipping this repo
@@ -498,8 +496,16 @@ Languages:
                 for week in author_obj.get("weeks", []):
                     additions += week.get("a", 0)
                     deletions += week.get("d", 0)
+            return additions, deletions
 
-        self._lines_changed = (additions, deletions)
+        # Query all repositories concurrently (bounded by the semaphore)
+        results = await asyncio.gather(
+            *(repo_lines(repo) for repo in await self.repos)
+        )
+        self._lines_changed = (
+            sum(a for a, _ in results),
+            sum(d for _, d in results),
+        )
         return self._lines_changed
 
     @property
@@ -511,11 +517,16 @@ Languages:
         if self._views is not None:
             return self._views
 
-        total = 0
-        for repo in await self.repos:
+        async def repo_views(repo: str) -> int:
             r = await self.queries.query_rest(f"/repos/{repo}/traffic/views")
-            for view in r.get("views", []):
-                total += view.get("count", 0)
+            if not isinstance(r, dict):
+                return 0
+            return sum(view.get("count", 0) for view in r.get("views", []))
+
+        # Query all repositories concurrently (bounded by the semaphore)
+        total = sum(
+            await asyncio.gather(*(repo_views(repo) for repo in await self.repos))
+        )
 
         self._views = total
         return total
